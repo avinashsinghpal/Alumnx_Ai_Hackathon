@@ -6,9 +6,9 @@ import mongoose from "mongoose";
 import { getEnv } from "./config/env.js";
 import { sanitizeInput } from "./middleware/sanitize.js";
 import { verifyCsrf } from "./middleware/csrf.js";
-import { requireAdmin, requireAuth } from "./middleware/auth.js";
 import authRoutes from "./routes/auth.js";
 import { createConversationsRouter } from "./routes/conversations.js";
+import { createAdminRouter } from "./routes/admin.js";
 import { logger } from "./utils/logger.js";
 
 export function createApp() {
@@ -55,10 +55,7 @@ export function createApp() {
   app.use("/api", verifyCsrf);
   app.use("/api/auth", authRoutes);
   app.use("/api/conversations", createConversationsRouter());
-
-  app.get("/api/admin/ping", requireAuth, requireAdmin, (_req, res) => {
-    return res.json({ ok: true });
-  });
+  app.use("/api/admin", createAdminRouter());
 
   app.use("/api", (_req, res) => {
     return res.status(404).json({ error: "API route not found." });

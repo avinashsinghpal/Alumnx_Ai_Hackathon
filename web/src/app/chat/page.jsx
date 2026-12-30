@@ -7,12 +7,15 @@ import {
   ArrowLeft,
   Briefcase,
   ExternalLink,
+  Frown,
   LogOut,
+  Meh,
   MessageSquarePlus,
   Paperclip,
   Search,
   Send,
   ShieldAlert,
+  Smile,
   Trash2,
   User as UserIcon,
   X,
@@ -184,6 +187,21 @@ export default function ChatPage() {
     await apiFetch("/api/auth/logout", { method: "POST" }).catch(() => {});
     clearCsrfToken();
     router.push("/login");
+  }
+
+  async function handleFeedback(messageId, feedbackValue) {
+    if (!activeId) return;
+    try {
+      const data = await apiFetch(`/api/conversations/${activeId}/messages/${messageId}/feedback`, {
+        method: "PATCH",
+        body: JSON.stringify({ feedback: feedbackValue }),
+      });
+      setMessages((prev) =>
+        prev.map((m) => (m._id === messageId ? { ...m, feedback: data.message.feedback } : m))
+      );
+    } catch (err) {
+      setError(err.message || "Could not save feedback.");
+    }
   }
 
   function handleAttachClick() {
@@ -503,6 +521,34 @@ export default function ChatPage() {
                           </span>
                         ) : null}
                       </div>
+                      {!isUser ? (
+                        <div className="mt-2 flex items-center gap-1 border-t border-white/10 pt-2">
+                          <span className="mr-1 text-[10px] text-zinc-500">Rate reply:</span>
+                          {[
+                            { value: "happy", label: "Happy", Icon: Smile },
+                            { value: "neutral", label: "Neutral", Icon: Meh },
+                            { value: "not_happy", label: "Not happy", Icon: Frown },
+                          ].map((item) => {
+                            const selected = m.feedback === item.value;
+                            return (
+                              <button
+                                key={item.value}
+                                type="button"
+                                onClick={() => handleFeedback(m._id, item.value)}
+                                title={item.label}
+                                aria-label={item.label}
+                                className={`rounded-lg p-1.5 transition ${
+                                  selected
+                                    ? "bg-blue-500/20 text-blue-300"
+                                    : "text-zinc-400 hover:bg-white/10 hover:text-zinc-200"
+                                }`}
+                              >
+                                <item.Icon className="h-3.5 w-3.5" />
+                              </button>
+                            );
+                          })}
+                        </div>
+                      ) : null}
                     </div>
                   </div>
                 );

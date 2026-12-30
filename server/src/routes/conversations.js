@@ -34,6 +34,10 @@ const sendMessageSchema = z.object({
   content: z.string().trim().min(1, "Message cannot be empty.").max(4000, "Message is too long."),
 });
 
+const feedbackSchema = z.object({
+  feedback: z.enum(["happy", "neutral", "not_happy"]),
+});
+
 const RECENT_WINDOW = 8;
 const SUMMARY_THRESHOLD = 12;
 
@@ -551,6 +555,48 @@ export function createConversationsRouter(deps = {}) {
       }
     }
   );
+
+  router.patch("/:id/messages/:messageId/feedback", async (req, res, next) => {
+    try {
+      if (!mongoose.isValidObjectId(req.params.id) || !mongoose.isValidObjectId(req.params.messageId)) {
+        return res.status(400).json({ error: "Invalid ID." });
+      }
+
+      const parsed = feedbackSchema.safeParse(req.body);
+      if (!parsed.success) {
+        return res.status(400).json({ error: "Feedback must be happy, neutral, or not_happy." });
+      }
+
+      const conversation = await Conversation.findOne({
+        _id: req.params.id,
+        userId: req.user._id,
+      });
+      if (!conversation) {
+        return res.status(404).json({ error: "Conversation not found." });
+      }
+
+      const message = await Message.findOne({
+        _id: req.params.messageId,
+        conversationId: conversation._id,
+        userId: req.user._id,
+        role: "assistant",
+      });
+      if (!message) {
+        return res.status(404).json({ error: "Assistant message not found." });
+      }
+
+      message.feedback = parsed.data.feedback;
+      message.feedbackAt = new Date();
+      await message.save();
+
+      conversation.humanSentiment = parsed.data.feedback;
+      await conversation.save();
+
+      return res.json({ message, conversation });
+    } catch (err) {
+      return next(err);
+    }
+  });
 
   return router;
 }
