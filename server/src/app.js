@@ -10,6 +10,7 @@ import authRoutes from "./routes/auth.js";
 import { createConversationsRouter } from "./routes/conversations.js";
 import { createAdminRouter } from "./routes/admin.js";
 import { createAdminKbRouter } from "./routes/adminKb.js";
+import { createAccountRouter } from "./routes/account.js";
 import { logger } from "./utils/logger.js";
 
 export function createApp() {
@@ -55,6 +56,7 @@ export function createApp() {
 
   app.use("/api", verifyCsrf);
   app.use("/api/auth", authRoutes);
+  app.use("/api/account", createAccountRouter());
   app.use("/api/conversations", createConversationsRouter());
   app.use("/api/admin/kb", createAdminKbRouter());
   app.use("/api/admin", createAdminRouter());

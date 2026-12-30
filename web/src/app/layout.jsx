@@ -1,4 +1,6 @@
 import { Geist, Geist_Mono } from "next/font/google";
+import { RouteProgress } from "@/components/RouteProgress";
+import { OfflineBanner } from "@/components/OfflineBanner";
 import "./globals.css";
 
 const geistSans = Geist({
@@ -19,7 +21,11 @@ export const metadata = {
 export default function RootLayout({ children }) {
   return (
     <html lang="en" className={`${geistSans.variable} ${geistMono.variable} dark`}>
-      <body className="min-h-screen antialiased selection:bg-blue-500/30">{children}</body>
+      <body className="min-h-screen antialiased selection:bg-blue-500/30">
+        <RouteProgress />
+        {children}
+        <OfflineBanner />
+      </body>
     </html>
   );
 }
