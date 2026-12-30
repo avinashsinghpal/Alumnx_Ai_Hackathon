@@ -1,0 +1,37 @@
+# Dependencies
+node_modules/
+.pnp
+.pnp.js
+
+# Environment files
+.env
+.env.*
+!.env.example
+!server/.env.example
+!web/.env.example
+
+# Build outputs
+.next/
+out/
+dist/
+build/
+coverage/
+
+# Logs
+logs/
+*.log
+npm-debug.log*
+
+# Resume and temporary upload files
+uploads/
+resumes/
+*.pdf
+*.doc
+*.docx
+
+# Unpacked template inspection folder
+template/unpacked/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
