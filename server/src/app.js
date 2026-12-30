@@ -8,6 +8,7 @@ import { sanitizeInput } from "./middleware/sanitize.js";
 import { verifyCsrf } from "./middleware/csrf.js";
 import { requireAdmin, requireAuth } from "./middleware/auth.js";
 import authRoutes from "./routes/auth.js";
+import { createConversationsRouter } from "./routes/conversations.js";
 import { logger } from "./utils/logger.js";
 
 export function createApp() {
@@ -53,6 +54,7 @@ export function createApp() {
 
   app.use("/api", verifyCsrf);
   app.use("/api/auth", authRoutes);
+  app.use("/api/conversations", createConversationsRouter());
 
   app.get("/api/admin/ping", requireAuth, requireAdmin, (_req, res) => {
     return res.json({ ok: true });
