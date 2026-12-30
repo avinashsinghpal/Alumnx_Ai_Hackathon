@@ -5,13 +5,17 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
   ArrowLeft,
+  Briefcase,
+  ExternalLink,
   LogOut,
   MessageSquarePlus,
   Paperclip,
   Search,
   Send,
+  ShieldAlert,
   Trash2,
   User as UserIcon,
+  X,
 } from "lucide-react";
 import { apiFetch, clearCsrfToken, streamSse } from "@/lib/api";
 import { MarkdownMessage } from "@/components/MarkdownMessage";
@@ -42,7 +46,10 @@ export default function ChatPage() {
   const [loadingList, setLoadingList] = useState(true);
   const [error, setError] = useState("");
   const [mobileShowChat, setMobileShowChat] = useState(false);
+  const [showConsentModal, setShowConsentModal] = useState(false);
+  const [uploadingResume, setUploadingResume] = useState(false);
   const messagesEndRef = useRef(null);
+  const fileInputRef = useRef(null);
 
   useEffect(() => {
     let active = true;
@@ -177,6 +184,63 @@ export default function ChatPage() {
     await apiFetch("/api/auth/logout", { method: "POST" }).catch(() => {});
     clearCsrfToken();
     router.push("/login");
+  }
+
+  function handleAttachClick() {
+    setError("");
+    if (!user?.resumeConsentAt) {
+      setShowConsentModal(true);
+      return;
+    }
+    fileInputRef.current?.click();
+  }
+
+  async function handleAcceptConsent() {
+    setError("");
+    try {
+      const data = await apiFetch("/api/auth/resume-consent", { method: "POST" });
+      setUser(data.user);
+      setShowConsentModal(false);
+      fileInputRef.current?.click();
+    } catch (err) {
+      setError(err.message || "Could not record resume consent.");
+    }
+  }
+
+  async function handleResumeSelected(e) {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file || uploadingResume || isStreaming) return;
+
+    setError("");
+    let targetId = activeId;
+    if (!targetId) {
+      const created = await handleNewChat();
+      if (!created) return;
+      targetId = created._id;
+    }
+
+    setUploadingResume(true);
+    try {
+      const formData = new FormData();
+      formData.append("resume", file);
+      const data = await apiFetch(`/api/conversations/${targetId}/resume`, {
+        method: "POST",
+        body: formData,
+      });
+      setMessages((prev) => [...prev, data.userMessage, data.assistantMessage]);
+      setActiveConversation(data.conversation);
+      setConversations((prev) => {
+        const updated = prev.map((c) =>
+          c._id === data.conversation._id ? { ...c, ...data.conversation } : c
+        );
+        return updated.sort((a, b) => new Date(b.lastMessageAt) - new Date(a.lastMessageAt));
+      });
+    } catch (err) {
+      setError(err.message || "Resume upload failed.");
+    } finally {
+      setUploadingResume(false);
+    }
   }
 
   const filteredConversations = conversations.filter((c) =>
@@ -377,7 +441,51 @@ export default function ChatPage() {
                       {isUser ? (
                         <p className="whitespace-pre-wrap break-words">{m.content}</p>
                       ) : (
-                        <MarkdownMessage content={m.content} />
+                        <>
+                          <MarkdownMessage content={m.content} />
+                          {Array.isArray(m.jobMatches) && m.jobMatches.length > 0 ? (
+                            <div className="mt-3 space-y-2.5">
+                              {m.jobMatches.map((job, idx) => (
+                                <div
+                                  key={`${job.url}-${idx}`}
+                                  className="rounded-xl border border-white/10 bg-black/30 p-3"
+                                >
+                                  <div className="flex items-start justify-between gap-2">
+                                    <div>
+                                      <p className="flex items-center gap-1.5 text-sm font-medium text-white">
+                                        <Briefcase className="h-3.5 w-3.5 text-blue-400" />
+                                        <span>{job.title}</span>
+                                      </p>
+                                      <p className="text-xs text-zinc-400">
+                                        {[job.company, job.location].filter(Boolean).join(" · ")}
+                                      </p>
+                                    </div>
+                                    <span className="shrink-0 rounded-full bg-blue-500/20 px-2.5 py-0.5 text-xs font-medium text-blue-300">
+                                      {job.fitScore}% fit
+                                    </span>
+                                  </div>
+                                  {job.explanation ? (
+                                    <p className="mt-2 text-xs text-zinc-200">{job.explanation}</p>
+                                  ) : null}
+                                  {job.mainGap ? (
+                                    <p className="mt-1 text-xs text-amber-300/90">
+                                      Main gap: {job.mainGap}
+                                    </p>
+                                  ) : null}
+                                  <a
+                                    href={job.url}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="mt-2 inline-flex items-center gap-1 text-xs font-medium text-blue-400 hover:underline"
+                                  >
+                                    <span>View on Alumnx Jobs</span>
+                                    <ExternalLink className="h-3 w-3" />
+                                  </a>
+                                </div>
+                              ))}
+                            </div>
+                          ) : null}
+                        </>
                       )}
                       <div
                         className={`mt-1.5 flex flex-wrap items-center gap-2 text-[10px] ${
@@ -425,12 +533,21 @@ export default function ChatPage() {
           onSubmit={handleSend}
           className="border-t border-white/10 bg-[#111215] px-4 py-3"
         >
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".pdf,.docx"
+            onChange={handleResumeSelected}
+            className="hidden"
+          />
           <div className="mx-auto flex max-w-3xl items-end gap-2">
             <button
               type="button"
-              disabled
-              title="Resume upload (PDF/DOCX) will be enabled in Phase 3"
-              className="rounded-xl border border-white/10 bg-white/5 p-2.5 text-zinc-400 opacity-60"
+              onClick={handleAttachClick}
+              disabled={uploadingResume || isStreaming}
+              title="Upload PDF or DOCX resume (max 4 MB)"
+              className="rounded-xl border border-white/10 bg-white/5 p-2.5 text-zinc-200 transition hover:bg-white/10 disabled:opacity-40"
+              aria-label="Upload resume"
             >
               <Paperclip className="h-4 w-4" />
             </button>
@@ -444,12 +561,17 @@ export default function ChatPage() {
                   handleSend();
                 }
               }}
-              placeholder="Ask a question about Alumnx AI Labs..."
-              className="max-h-36 flex-1 resize-none rounded-xl border border-white/10 bg-black/40 px-3.5 py-2.5 text-sm text-white outline-none focus:border-blue-500"
+              placeholder={
+                uploadingResume
+                  ? "Analyzing resume and matching jobs..."
+                  : "Ask a question about Alumnx AI Labs..."
+              }
+              disabled={uploadingResume}
+              className="max-h-36 flex-1 resize-none rounded-xl border border-white/10 bg-black/40 px-3.5 py-2.5 text-sm text-white outline-none focus:border-blue-500 disabled:opacity-60"
             />
             <button
               type="submit"
-              disabled={isStreaming || !input.trim()}
+              disabled={isStreaming || uploadingResume || !input.trim()}
               className="rounded-xl bg-blue-600 p-2.5 text-white transition hover:bg-blue-500 disabled:opacity-40"
               aria-label="Send message"
             >
@@ -458,6 +580,53 @@ export default function ChatPage() {
           </div>
         </form>
       </main>
+
+      {showConsentModal ? (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-md rounded-2xl border border-white/15 bg-[#161618] p-6">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2 text-white">
+                <ShieldAlert className="h-5 w-5 text-blue-400" />
+                <h2 className="text-base font-medium">Resume Processing Consent</h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowConsentModal(false)}
+                className="rounded-lg p-1 text-zinc-400 hover:bg-white/10"
+                aria-label="Close"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <p className="mt-3 text-sm text-zinc-300">
+              Before uploading your resume, please confirm that you consent to sending the
+              extracted resume text to Google Gemini to identify your skills, experience, and job
+              matches.
+            </p>
+            <ul className="mt-3 list-disc space-y-1 pl-5 text-xs text-zinc-400">
+              <li>Your file is parsed in memory and never stored on disk.</li>
+              <li>Raw resume text is not logged by our server.</li>
+              <li>Only PDF and DOCX files up to 4 MB are supported.</li>
+            </ul>
+            <div className="mt-6 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setShowConsentModal(false)}
+                className="rounded-full border border-white/15 px-4 py-2 text-xs text-zinc-300 hover:bg-white/10"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleAcceptConsent}
+                className="rounded-full bg-white px-4 py-2 text-xs font-medium text-black hover:bg-zinc-200"
+              >
+                I agree, choose file
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }

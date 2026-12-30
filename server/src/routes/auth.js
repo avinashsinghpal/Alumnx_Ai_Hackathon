@@ -119,4 +119,17 @@ router.get("/me", requireAuth, (req, res) => {
   return res.json({ user: toPublicUser(req.user) });
 });
 
+router.post("/resume-consent", requireAuth, async (req, res, next) => {
+  try {
+    const updated = await User.findByIdAndUpdate(
+      req.user._id,
+      { resumeConsentAt: new Date() },
+      { new: true }
+    ).lean();
+    return res.json({ user: toPublicUser(updated) });
+  } catch (err) {
+    return next(err);
+  }
+});
+
 export default router;

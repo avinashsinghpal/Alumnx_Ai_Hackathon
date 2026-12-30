@@ -1,8 +1,9 @@
 import { Router } from "express";
 import mongoose from "mongoose";
+import multer from "multer";
 import { z } from "zod";
 import { requireAuth } from "../middleware/auth.js";
-import { chatLimiter } from "../middleware/rateLimit.js";
+import { chatLimiter, uploadLimiter } from "../middleware/rateLimit.js";
 import { Conversation } from "../models/Conversation.js";
 import { Message } from "../models/Message.js";
 import { getPublishedKnowledgeBase } from "../services/kbService.js";
@@ -11,10 +12,18 @@ import {
   recordModelCall,
 } from "../services/costService.js";
 import {
+  explainJobMatches,
+  extractResumeProfile,
   routeQuestion,
   streamAnswer,
   summarizeHistory,
 } from "../services/geminiService.js";
+import {
+  extractResumeText,
+  MAX_RESUME_BYTES,
+  validateResumeFile,
+} from "../services/resumeService.js";
+import { searchJobsViaMcp } from "../services/mcpJobsService.js";
 import { logger } from "../utils/logger.js";
 
 const createConversationSchema = z.object({
@@ -31,7 +40,20 @@ const SUMMARY_THRESHOLD = 12;
 export function createConversationsRouter(deps = {}) {
   const kbSvc = deps.kbService || { getPublishedKnowledgeBase };
   const costSvc = deps.costService || { checkTokenAndSpendCaps, recordModelCall };
-  const geminiSvc = deps.geminiService || { routeQuestion, streamAnswer, summarizeHistory };
+  const geminiSvc = deps.geminiService || {
+    routeQuestion,
+    streamAnswer,
+    summarizeHistory,
+    extractResumeProfile,
+    explainJobMatches,
+  };
+  const resumeSvc = deps.resumeService || { validateResumeFile, extractResumeText };
+  const mcpSvc = deps.mcpJobsService || { searchJobsViaMcp };
+
+  const upload = multer({
+    storage: multer.memoryStorage(),
+    limits: { fileSize: MAX_RESUME_BYTES },
+  });
 
   const router = Router();
   router.use(requireAuth);
@@ -313,6 +335,222 @@ export function createConversationsRouter(deps = {}) {
       return next(err);
     }
   });
+
+  router.post(
+    "/:id/resume",
+    uploadLimiter,
+    (req, res, next) => {
+      upload.single("resume")(req, res, (err) => {
+        if (err) {
+          if (err.code === "LIMIT_FILE_SIZE") {
+            return res.status(400).json({ error: "Resume file exceeds the 4 MB limit." });
+          }
+          return res.status(400).json({ error: err.message || "Invalid file upload." });
+        }
+        return next();
+      });
+    },
+    async (req, res, next) => {
+      try {
+        if (!mongoose.isValidObjectId(req.params.id)) {
+          return res.status(400).json({ error: "Invalid conversation ID." });
+        }
+
+        if (!req.user.resumeConsentAt) {
+          return res.status(403).json({
+            error: "Please accept resume processing consent before uploading a resume.",
+          });
+        }
+
+        const conversation = await Conversation.findOne({
+          _id: req.params.id,
+          userId: req.user._id,
+        });
+        if (!conversation) {
+          return res.status(404).json({ error: "Conversation not found." });
+        }
+
+        const capCheck = await costSvc.checkTokenAndSpendCaps(req.user._id);
+        if (!capCheck.allowed) {
+          return res.status(429).json({ error: capCheck.reason });
+        }
+
+        if (!req.file) {
+          return res.status(400).json({ error: "Please attach a PDF or DOCX resume file." });
+        }
+
+        let fileType;
+        try {
+          fileType = resumeSvc.validateResumeFile({
+            originalname: req.file.originalname,
+            buffer: req.file.buffer,
+            size: req.file.size,
+          });
+        } catch (validationErr) {
+          return res.status(validationErr.statusCode || 400).json({ error: validationErr.message });
+        }
+
+        let resumeText;
+        try {
+          resumeText = await resumeSvc.extractResumeText({
+            buffer: req.file.buffer,
+            fileType,
+          });
+        } catch (parseErr) {
+          return res.status(parseErr.statusCode || 400).json({ error: parseErr.message });
+        }
+
+        const safeFilename = (req.file.originalname || "resume").replace(/[^\w.\- ]+/g, "_").slice(0, 100);
+        const userMessage = await Message.create({
+          conversationId: conversation._id,
+          userId: req.user._id,
+          role: "user",
+          content: `Uploaded resume: ${safeFilename}`,
+          attachmentMeta: {
+            filename: safeFilename,
+            mimeType: req.file.mimetype,
+            sizeBytes: req.file.size,
+          },
+        });
+
+        const extraction = await geminiSvc.extractResumeProfile(resumeText);
+        await costSvc.recordModelCall({
+          userId: req.user._id,
+          conversationId: conversation._id,
+          messageId: userMessage._id,
+          stage: "resume_extraction",
+          model: extraction.model,
+          usage: extraction.usage,
+          latencyMs: extraction.latencyMs,
+        });
+
+        let scoredJobs = [];
+        let mcpError = null;
+        try {
+          scoredJobs = await mcpSvc.searchJobsViaMcp(extraction.profile);
+        } catch (err) {
+          mcpError = err;
+          logger.warn("MCP job search failed", {
+            conversationId: conversation._id.toString(),
+            message: err?.message,
+          });
+        }
+
+        let explanationUsage = {
+          inputTokens: 0,
+          outputTokens: 0,
+          cachedTokens: 0,
+          thinkingTokens: 0,
+          estimatedCostUsd: 0,
+        };
+        let explanationLatency = 0;
+        let finalMatches = [];
+
+        if (scoredJobs.length > 0) {
+          const explanationResult = await geminiSvc.explainJobMatches({
+            profile: extraction.profile,
+            scoredJobs,
+          });
+          explanationUsage = explanationResult.usage;
+          explanationLatency = explanationResult.latencyMs;
+
+          await costSvc.recordModelCall({
+            userId: req.user._id,
+            conversationId: conversation._id,
+            stage: "ranking",
+            model: explanationResult.model,
+            usage: explanationResult.usage,
+            latencyMs: explanationResult.latencyMs,
+          });
+
+          const byUrl = new Map(
+            (explanationResult.explanations || []).map((e) => [e.url, e])
+          );
+          finalMatches = scoredJobs.map((job) => {
+            const exp = byUrl.get(job.url);
+            return {
+              title: job.title,
+              company: job.company,
+              location: job.location,
+              url: job.url,
+              fitScore: job.fitScore,
+              explanation: exp?.explanation || "Matches your extracted skills and experience.",
+              mainGap: exp?.mainGap || "Review full listing for specific requirements.",
+            };
+          });
+        }
+
+        const skillsLine =
+          extraction.profile.skills.length > 0
+            ? extraction.profile.skills.slice(0, 10).join(", ")
+            : "None detected";
+
+        let replyText;
+        if (mcpError) {
+          replyText = `I extracted your resume profile (**${extraction.profile.seniority}**, skills: ${skillsLine}), but the jobs portal is temporarily unavailable. Please try again shortly.`;
+        } else if (finalMatches.length === 0) {
+          replyText = `I extracted your resume profile (**${extraction.profile.seniority}**, skills: ${skillsLine}), but no matching jobs were returned by the portal right now.`;
+        } else {
+          replyText = `I analyzed your resume (**${extraction.profile.seniority}**, ${extraction.profile.experienceYears} yrs experience, skills: ${skillsLine}) and ranked the top ${finalMatches.length} matching jobs from the Alumnx portal:`;
+        }
+
+        const combinedUsage = {
+          inputTokens: (extraction.usage.inputTokens || 0) + (explanationUsage.inputTokens || 0),
+          outputTokens: (extraction.usage.outputTokens || 0) + (explanationUsage.outputTokens || 0),
+          cachedTokens: (extraction.usage.cachedTokens || 0) + (explanationUsage.cachedTokens || 0),
+          thinkingTokens:
+            (extraction.usage.thinkingTokens || 0) + (explanationUsage.thinkingTokens || 0),
+          estimatedCostUsd: Number(
+            (
+              (extraction.usage.estimatedCostUsd || 0) +
+              (explanationUsage.estimatedCostUsd || 0)
+            ).toFixed(8)
+          ),
+          latencyMs: (extraction.latencyMs || 0) + explanationLatency,
+        };
+
+        const assistantMessage = await Message.create({
+          conversationId: conversation._id,
+          userId: req.user._id,
+          role: "assistant",
+          content: replyText,
+          category: "Resume & Jobs",
+          jobMatches: finalMatches,
+          usage: combinedUsage,
+        });
+
+        conversation.totalInputTokens += combinedUsage.inputTokens;
+        conversation.totalOutputTokens += combinedUsage.outputTokens;
+        conversation.totalCachedTokens += combinedUsage.cachedTokens;
+        conversation.totalThinkingTokens += combinedUsage.thinkingTokens;
+        conversation.totalCostUsd = Number(
+          ((conversation.totalCostUsd || 0) + combinedUsage.estimatedCostUsd).toFixed(8)
+        );
+        conversation.lastMessageAt = new Date();
+        if (conversation.title === "New conversation") {
+          conversation.title = `Resume: ${safeFilename}`.slice(0, 60);
+        }
+        await conversation.save();
+
+        return res.status(201).json({
+          userMessage,
+          assistantMessage,
+          conversation: {
+            _id: conversation._id,
+            title: conversation.title,
+            totalInputTokens: conversation.totalInputTokens,
+            totalOutputTokens: conversation.totalOutputTokens,
+            totalCachedTokens: conversation.totalCachedTokens,
+            totalThinkingTokens: conversation.totalThinkingTokens,
+            totalCostUsd: conversation.totalCostUsd,
+            lastMessageAt: conversation.lastMessageAt,
+          },
+        });
+      } catch (err) {
+        return next(err);
+      }
+    }
+  );
 
   return router;
 }
